@@ -53,7 +53,7 @@ async def disable_schedule_bot(message: Message):
 
 
 @router.message(Command("enable_schedule"))
-async def disable_schedule_bot(message: Message):
+async def enable_schedule_bot(message: Message):
     await r.set("enable_schedule", 1)
     await message.answer("Schedule enabled!")
 

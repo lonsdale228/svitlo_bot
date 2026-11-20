@@ -2,10 +2,9 @@ import asyncio
 import datetime
 import json
 import re
-from typing import Any, Coroutine
-from zoneinfo import ZoneInfo
 
 import aiohttp
+import pytz
 
 
 dtek_url = "https://www.dtek-oem.com.ua/ua/shutdowns"
@@ -33,132 +32,103 @@ headers = {
 }
 
 
+KYIV_TZ = pytz.timezone("Europe/Kyiv")
+GROUP = "GPV4.2"
+MAX_ROBOT_RETRIES = 5
+
+# DTEK hour status -> (first half off, second half off)
+_OFF_HALVES = {
+    "no": (True, True),
+    "first": (True, False),
+    "second": (False, True),
+}
+
+
+def _fmt_slot(slot: int) -> str:
+    """Half-hour slot index (0..48) -> 'HH:MM'. 48 -> '24:00'."""
+    return f"{slot // 2:02d}:{'30' if slot % 2 else '00'}"
+
+
 def convert_dtek_dict_to_time_ranges(dtek_dict: dict) -> list[str]:
+    """
+    DTEK keys are "1".."24", key N describes hour N-1..N.
+    Each hour is split into two half-hour slots, then consecutive
+    "off" slots are merged into a single interval, so
+    11:30-12:00 + 12:00-19:00 becomes 11:30-19:00.
+    """
+    off = [False] * 48
+    for key, status in dtek_dict.items():
+        try:
+            hour = int(key) - 1
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= hour < 24:
+            continue
+        first, second = _OFF_HALVES.get(status, (False, False))
+        off[hour * 2] = first
+        off[hour * 2 + 1] = second
+
     result = []
-    hours = sorted(int(h) for h in dtek_dict.keys())
-
-    i = 0
-    while i < len(hours):
-        hour = hours[i]
-        status = dtek_dict[str(hour)]
-
-        # Actual hour is hour - 1
-        actual_hour = hour - 1
-
-        if status == "no":
-            # Start of "no" interval
-            start_h = actual_hour
-            # Find end of consecutive "no" hours
-            while i < len(hours) and dtek_dict[str(hours[i])] == "no":
-                i += 1
-
-            # Check if next hour has "first" status - include it in interval
-            if i < len(hours) and dtek_dict[str(hours[i])] == "first":
-                end_h = hours[i] - 1
-                if end_h == 23:
-                    result.append(f"з {start_h:02d}:00 по 00:00")
-                else:
-                    result.append(f"з {start_h:02d}:00 по {end_h:02d}:30")
-                i += 1  # Skip the "first" hour
-            else:
-                # Just "no" hours
-                end_h = hours[i - 1]  # No need to +1 since we already subtracted 1
-                if start_h == 23:
-                    result.append(f"з {start_h:02d}:00 по 00:00")
-                else:
-                    result.append(f"з {start_h:02d}:00 по {end_h:02d}:00")
-
-        elif status == "first":
-            # Check if next hour is "second" - merge them
-            if (
-                i + 1 < len(hours)
-                and hours[i + 1] == hour + 1
-                and dtek_dict[str(hour + 1)] == "second"
-            ):
-                # Full hour: actual_hour:00 to actual_hour+1:00
-                if actual_hour == 23:
-                    result.append(f"з {actual_hour:02d}:00 по 00:00")
-                else:
-                    result.append(f"з {actual_hour:02d}:00 по {actual_hour + 1:02d}:00")
-                i += 2
-            else:
-                # Just first half: actual_hour:00 to actual_hour:30
-                result.append(f"з {actual_hour:02d}:00 по {actual_hour:02d}:30")
-                i += 1
-
-        elif status == "second":
-            # Second half: actual_hour:30 to actual_hour+1:00
-            if actual_hour == 23:
-                result.append(f"з {actual_hour:02d}:00 по 00:00")
-            else:
-                result.append(f"з {actual_hour:02d}:30 по {actual_hour + 1:02d}:00")
-            i += 1
-
-        else:
-            i += 1
-
+    slot = 0
+    while slot < 48:
+        if not off[slot]:
+            slot += 1
+            continue
+        start = slot
+        while slot < 48 and off[slot]:
+            slot += 1
+        result.append(f"з {_fmt_slot(start)} по {_fmt_slot(slot)}")
     return result
 
 
+async def get_raw_dtek_timetable() -> dict | None:
+    """Fetch DTEK shutdowns page and return parsed DisconSchedule.fact JSON."""
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for attempt in range(MAX_ROBOT_RETRIES):
+            async with session.get(dtek_url) as response:
+                html = await response.text()
+            if "ROBOT" not in html:
+                break
+            await asyncio.sleep(2 * (attempt + 1))
+        else:
+            raise RuntimeError("DTEK anti-bot page, retries exhausted")
+
+    match = re.search(r"DisconSchedule\.fact\s*=\s*({.*})", html, flags=re.S)
+    if not match:
+        raise ValueError("DisconSchedule.fact JSON not found on page")
+    return json.loads(match.group(1))
+
+
+def split_days(data: dict | None) -> tuple[dict, dict, str]:
+    """Raw DisconSchedule.fact -> (today hours dict, tomorrow hours dict, update str)."""
+    if not data:
+        return {}, {}, ""
+
+    today = datetime.datetime.now(tz=KYIV_TZ).date()
+    raw_today: dict = {}
+    raw_tomorrow: dict = {}
+
+    for key, val in (data.get("data") or {}).items():
+        day = datetime.datetime.fromtimestamp(int(key), tz=KYIV_TZ).date()
+        group = (val or {}).get(GROUP)
+        if not group:
+            continue
+        if day == today:
+            raw_today = group
+        elif day > today:
+            raw_tomorrow = group
+
+    return raw_today, raw_tomorrow, data.get("update") or ""
+
+
 async def get_dtek_timetable() -> tuple[list[str], list[str], str]:
-    async with aiohttp.ClientSession(headers=headers) as session:
-        async with session.get(dtek_url, headers=headers) as response:
-            html = await response.text()
+    raw_today, raw_tomorrow, last_update_time = split_days(await get_raw_dtek_timetable())
+    return (
+        convert_dtek_dict_to_time_ranges(raw_today),
+        convert_dtek_dict_to_time_ranges(raw_tomorrow),
+        last_update_time,
+    )
 
-            if "ROBOT" in html:
-                await asyncio.sleep(2)
-                await get_dtek_timetable()
-                return
-
-            pattern = r"DisconSchedule\.fact\s*=\s*({.*})"
-            match = re.search(pattern, html, flags=re.S)
-            if not match:
-                raise ValueError("JSON not found inside last <script>")
-
-            json_text = match.group(1)
-            data = json.loads(json_text)
-
-            now = datetime.datetime.now(tz=ZoneInfo("Europe/Kyiv"))
-            if data is None:
-                return [], [], ''
-            if not data["data"]:
-                last_update_time: str = data["update"]
-                return [], [], last_update_time
-            for key, val in data["data"].items():
-                dtek_time = datetime.datetime.fromtimestamp(
-                    int(key), tz=ZoneInfo("Europe/Kyiv")
-                )
-                if dtek_time.date() == now.date():
-                    converted_ranges_today = convert_dtek_dict_to_time_ranges(
-                        val["GPV4.2"]
-                    )
-                else:
-                    converted_ranges_tomorrow = convert_dtek_dict_to_time_ranges(
-                        val["GPV4.2"]
-                    )
-
-            last_update_time: str = data["update"]
-            return converted_ranges_today, converted_ranges_tomorrow, last_update_time
-
-async def get_raw_dtek_timetable() -> dict:
-    async with aiohttp.ClientSession(headers=headers) as session:
-        async with session.get(dtek_url, headers=headers) as response:
-            html = await response.text()
-
-            if "ROBOT" in html:
-                await asyncio.sleep(2)
-                await get_dtek_timetable()
-                return
-
-            pattern = r"DisconSchedule\.fact\s*=\s*({.*})"
-            match = re.search(pattern, html, flags=re.S)
-            if not match:
-                raise ValueError("JSON not found inside last <script>")
-
-            json_text = match.group(1)
-            data = json.loads(json_text)
-
-            return data
 
 if __name__ == "__main__":
-    asyncio.run(get_dtek_timetable())
+    print(asyncio.run(get_dtek_timetable()))

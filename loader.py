@@ -2,15 +2,14 @@ import logging
 import os
 
 import nest_asyncio
+import pytz
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from pyrogram import Client
-import tgcrypto
+
 from handlers.admin import router
+
 nest_asyncio.apply()
-
-
-
 
 TOKEN = os.environ.get("BOT_TOKEN")
 bot = Bot(
@@ -20,6 +19,8 @@ bot = Bot(
 dp = Dispatcher()
 dp.include_router(router)
 TIMEZONE = "Europe/Kyiv"
+KYIV_TZ = pytz.timezone(TIMEZONE)
+DONATE_LINK = os.getenv("DONATE_LINK")
 
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")

@@ -4,8 +4,7 @@ import re
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from bot import DONATE_LINK
-from loader import dtek_timetable_bot as bot
+from loader import DONATE_LINK, logger
 from ocr.cv import crop_img
 
 dtek_chat_id = -1399067835  # @dtek_ua
@@ -25,8 +24,12 @@ async def on_monitor_msg(client: Client, message: Message):
             file.seek(0)
             cropped_img = crop_img(file)
 
-            text = "⚠️ " + message.caption.html
+            caption = message.caption.html if message.caption else ""
+            text = "⚠️ " + caption
             text += f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
 
-            await bot.send_photo(chat_id=my_id, photo=cropped_img, caption=text)
+            try:
+                await client.send_photo(chat_id=my_id, photo=cropped_img, caption=text)
+            except Exception as e:
+                logger.error(f"dtek plugin send_photo: {e!r}")
 

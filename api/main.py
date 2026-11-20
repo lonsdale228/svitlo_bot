@@ -11,7 +11,6 @@ from fastapi import FastAPI, Depends, Request
 from pydantic import BaseModel
 from fastapi_limiter import FastAPILimiter
 from fastapi_limiter.depends import RateLimiter
-from fastapi import FastAPI, Request, Response
 
 TIMEZONE = 'Europe/Kyiv'
 
@@ -19,13 +18,10 @@ API_KEY = os.getenv("API_KEY")
 
 username = os.getenv("REDIS_USERNAME")
 password = os.getenv("REDIS_PASSWORD")
-logging.error(f"Error: {password}")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-
-    username = os.getenv("REDIS_USERNAME")
-    password = os.getenv("REDIS_PASSWORD")
-    logging.error(f"Error: {password}")
 
     if os.name == 'nt':
         redis_connection = redis.from_url(f"redis://:{password}@127.0.0.1:6379", encoding="utf-8", decode_responses=True)

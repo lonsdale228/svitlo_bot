@@ -1,142 +1,205 @@
 import asyncio
 import datetime
+import html
 import json
 import os
+import re
 
 import aiohttp
 from aiogram import Bot
-from aiogram.types import FSInputFile, InputMediaPhoto
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import BufferedInputFile, InputMediaPhoto
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from redis import Redis
+from redis.asyncio import Redis
 
-from get_dtek_timetable import get_dtek_timetable
-from loader import bot, dp, logger, dtek_timetable_bot
+from get_dtek_timetable import (
+    convert_dtek_dict_to_time_ranges,
+    get_raw_dtek_timetable,
+    headers as DTEK_HEADERS,
+    split_days,
+)
+from loader import bot, dp, logger, dtek_timetable_bot, DONATE_LINK, KYIV_TZ
 from models import Zone
 from redis_loader import r
 from send_request import send_on_request, send_off_request
+from timetable_image import render_timetable
 from utils import time_format, get_next_zones, time_with_tz, zone_to_string
 from timetables import zones
 
 MY_ID = os.getenv("CHANNEL_ID")
 DTEK_UPDATE_INTERVAL = 90
 MSG_UPDATE_INTERVAL = 10
+MAX_ROBOT_RETRIES = 5
+CAPTION_LIMIT = 1024
+
+DTEK_AJAX_URL = "https://www.dtek-oem.com.ua/ua/ajax"
 REGION_NAME = "с. Лиманка"
 STREET_NAME = "вул. Центральна"
 HOUSE_NUM = "7/1"
-DONATE_LINK = os.getenv("DONATE_LINK")
 
+DONATE_FOOTER = f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
 
-# REGION_NAME = "м. Одеса"
-# STREET_NAME = "вул. Інглезі"
-# HOUSE_NUM = "1"
+# Keep references to fire-and-forget tasks so they are not garbage-collected
+_background_tasks: set[asyncio.Task] = set()
 
 
 def to_int_or_none(val):
     return None if val is None else int(val)
 
 
-async def check_electricity_change(lock):
-    pause = int(await r.get("pause"))
+def _spawn(coro):
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
-    if pause != 1:
-        current_status = await r.get("status")
-        prev_status = await r.get("prev_status")
 
-        current_status = to_int_or_none(current_status)
-        prev_status = to_int_or_none(prev_status)
+async def _get_ts(key: str) -> float:
+    val = await r.get(key)
+    return float(val) if val else time_with_tz().timestamp()
 
-        # at first start
-        if (current_status is not None) and (prev_status is None):
-            await r.set("prev_status", current_status)
 
-        if current_status != prev_status:
-            async with lock:
-                await send_change_msg(current_status)
-            await r.set("prev_status", current_status)
-        else:
-            ...
+def _ts_to_kyiv(ts: float) -> datetime.datetime:
+    return datetime.datetime.fromtimestamp(ts, tz=KYIV_TZ)
+
+
+def format_ranges(ranges: list[str] | None) -> str:
+    if not ranges:
+        return "Відсутній"
+    return "Світло буде відсутнє \n🕓 " + " \n🕓 ".join(ranges)
+
+
+async def _load_json(key: str, default):
+    raw = await r.get(key)
+    if not raw:
+        return default
+    try:
+        return json.loads(raw) or default
+    except json.JSONDecodeError:
+        return default
+
+
+def _visible_len(text: str) -> int:
+    """Length as Telegram counts it: without HTML tags, in UTF-16 units."""
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+# ---- timetable picture ------------------------------------------------------
+
+async def _timetable_image_state() -> tuple[dict, dict, datetime.datetime, str]:
+    """Picture inputs + a key that changes only when the picture changes."""
+    raw_today = await _load_json("raw_today", {})
+    raw_tomorrow = await _load_json("raw_tomorrow", {})
+    now = time_with_tz()
+    key = json.dumps(
+        [raw_today, raw_tomorrow, now.strftime("%Y-%m-%d %H")], sort_keys=True
+    )
+    return raw_today, raw_tomorrow, now, key
+
+
+async def _render_photo(raw_today: dict, raw_tomorrow: dict, now) -> BufferedInputFile:
+    buf = await asyncio.to_thread(render_timetable, raw_today, raw_tomorrow, now)
+    return BufferedInputFile(buf.read(), filename="timetable.png")
+
+
+async def send_status_message(text: str, notify: bool = True):
+    """New status message: caption on top, timetable picture below."""
+    raw_today, raw_tomorrow, now, img_key = await _timetable_image_state()
+    msg = await bot.send_photo(
+        MY_ID,
+        photo=await _render_photo(raw_today, raw_tomorrow, now),
+        caption=text,
+        show_caption_above_media=True,
+        disable_notification=not notify,
+    )
+    await r.mset(
+        {"edit_msg_id": msg.message_id, "edit_msg_is_photo": 1, "prev_img_key": img_key}
+    )
+    # new message -> force msg_editor to render it
+    await r.delete("prev_msg_text")
+    return msg
+
+
+async def _edit_text_or_caption(message_id: int, text: str, is_photo: bool):
+    if is_photo:
+        await bot.edit_message_caption(
+            chat_id=MY_ID,
+            message_id=message_id,
+            caption=text,
+            show_caption_above_media=True,
+        )
     else:
-        logger.info("Paused...")
+        await bot.edit_message_text(text=text, chat_id=MY_ID, message_id=message_id)
+
+
+# ---- jobs -------------------------------------------------------------------
+
+async def check_electricity_change(lock: asyncio.Lock):
+    if to_int_or_none(await r.get("pause")) == 1:
+        logger.debug("Paused...")
+        return
+
+    current_status = to_int_or_none(await r.get("status"))
+    prev_status = to_int_or_none(await r.get("prev_status"))
+
+    if current_status is None:
+        return
+
+    # first start: remember current state, don't announce a change
+    if prev_status is None:
+        await r.set("prev_status", current_status)
+        return
+
+    if current_status != prev_status:
+        # store first, so a failure while sending can't cause a message flood
+        await r.set("prev_status", current_status)
+        async with lock:
+            await send_change_msg(current_status)
 
 
 async def send_change_msg(is_on: int):
-    msg_text = f""
-
     now = time_with_tz()
+    now_ts = now.timestamp()
     now_strf = now.strftime("%H:%M:%S")
 
-    off_time = datetime.datetime.fromtimestamp(float(await r.get("off_time")))
-    on_time = datetime.datetime.fromtimestamp(float(await r.get("on_time")))
-
-    tz_info_off_time = off_time.tzinfo
-    tz_info_on_time = on_time.tzinfo
-
-    prev_msg_id = int(await r.get("edit_msg_id"))
+    off_ts = await _get_ts("off_time")
+    on_ts = await _get_ts("on_time")
+    prev_msg_id = to_int_or_none(await r.get("edit_msg_id"))
+    prev_is_photo = bool(to_int_or_none(await r.get("edit_msg_is_photo")))
 
     if is_on == 1:
-        # send post
-        asyncio.create_task(send_on_request())
-        msg_text += "💡Світло з'явилося!"
-        await r.set("on_time", str(now.timestamp()))
-
+        _spawn(send_on_request())
+        msg_text = "💡Світло з'явилося!"
+        await r.set("on_time", str(now_ts))
         prev_msg_text = (
             f"<i>Світла не було: \n"
-            f"з {off_time.strftime('%H:%M:%S')} по {now_strf} \n"
+            f"з {_ts_to_kyiv(off_ts).strftime('%H:%M:%S')} по {now_strf} \n"
             f"Протягом: \n"
-            f"{time_format((now.replace(tzinfo=tz_info_off_time) - off_time).total_seconds())}</i>"
+            f"{time_format(now_ts - off_ts)}</i>"
         )
-        prev_msg_text += f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
-
     else:
-        # send post
-        asyncio.create_task(send_off_request())
-        msg_text += "⚫️Світло зникло!"
-        await r.set("off_time", str(now.timestamp()))
+        _spawn(send_off_request())
+        msg_text = "⚫️Світло зникло!"
+        await r.set("off_time", str(now_ts))
         prev_msg_text = (
             f"<i>Світло було: \n"
-            f"з {on_time.strftime('%H:%M:%S')} по {now_strf} \n"
+            f"з {_ts_to_kyiv(on_ts).strftime('%H:%M:%S')} по {now_strf} \n"
             f"Протягом: \n"
-            f"{time_format((now.replace(tzinfo=tz_info_on_time) - on_time).total_seconds())}</i>"
+            f"{time_format(now_ts - on_ts)}</i>"
         )
-        prev_msg_text += f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
+    prev_msg_text += DONATE_FOOTER
 
-    msg = await bot.send_message(MY_ID, msg_text, disable_notification=False)
+    await send_status_message(msg_text)
 
-    await bot.edit_message_text(
-        text=prev_msg_text, chat_id=MY_ID, message_id=prev_msg_id
-    )
-
-    await r.set("prev_msg_id", prev_msg_id)
-    await r.set("edit_msg_id", msg.message_id)
+    if prev_msg_id is not None:
+        await r.set("prev_msg_id", prev_msg_id)
+        try:
+            await _edit_text_or_caption(prev_msg_id, prev_msg_text, prev_is_photo)
+        except TelegramBadRequest as e:
+            logger.warning(f"Can't edit previous message {prev_msg_id}: {e}")
 
 
 async def dtek_checker(redis: Redis):
-    url = "https://www.dtek-oem.com.ua/ua/ajax"
-    REGION_NAME = "с. Лиманка"
-    STREET_NAME = "вул. Центральна"
-    HOUSE_NUM = "7/1"
-    headers = {
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Encoding": "gzip, deflate, br, zstd",
-        "Accept-Language": "ru-UA,ru;q=0.9,en-US;q=0.8,en;q=0.7,uk-UA;q=0.6,uk;q=0.5,ru-RU;q=0.4",
-        "Cache-Control": "no-cache",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-        "Cookie": "Domain=dtek-oem.com.ua; _language=4feef5ffdc846bbf9c35c97292b7b3e6c48117a536a6462b530e0984a39d6bd4a%3A2%3A%7Bi%3A0%3Bs%3A9%3A%22_language%22%3Bi%3A1%3Bs%3A2%3A%22uk%22%3B%7D; visid_incap_2398477=ghJ0YgB6R/KpZqwEZxd+EoTBuWcAAAAAQUIPAAAAAADnQgnSvBV37xZZSm1fpS2A; _hjSessionUser_2709929=eyJpZCI6ImEyMDNmZDQ1LTcxNWEtNTNkZS04MmZlLWQwM2JjZGFhNmM2MSIsImNyZWF0ZWQiOjE3MjA0NjUyMjgwNDYsImV4aXN0aW5nIjp0cnVlfQ==; dtek-oem=270l552t6ieairkj86vu0rvsbs; _csrf-dtek-oem=e8a957ff6d0501cd896ae0d5d4f71df37f4d2d3b83834278c677f85ef15485f5a%3A2%3A%7Bi%3A0%3Bs%3A14%3A%22_csrf-dtek-oem%22%3Bi%3A1%3Bs%3A32%3A%22F6rC_JSWvCHY90MNFplfGz2RG87NH3bB%22%3B%7D; incap_ses_688_2398477=69b1dXNC8R3mpdgjDqAkDITBuWcAAAAAlLWhTrVrjoQMNEq5zfa/3A==; _ga_B5BT53GY2T=GS1.1.1740226949.1.0.1740226949.60.0.0; _ga=GA1.3.1034517031.1740226950; _gid=GA1.3.548904090.1740226950; _gat_gtag_UA_141782039_1=1; incap_wrt_377=kcG5ZwAAAAALawVxGQAI+QIQ7vmbnFAYvYXnvQYgAiiFg+e9BjABp6YztWQ5tmYh13BRxr9v5Q==",
-        "Origin": "https://www.dtek-oem.com.ua",
-        "Pragma": "no-cache",
-        "Priority": "u=1, i",
-        "Referer": "https://www.dtek-oem.com.ua/ua/shutdowns",
-        "Sec-Ch-Ua": '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
-        "Sec-Ch-Ua-Mobile": "?0",
-        "Sec-Ch-Ua-Platform": '"Windows"',
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-        "X-Csrf-Token": "gJASGCjYpQvg7GGEDT4eIueld_RnbGIshdRB5sH4ZijGpmBbd5L2XJavKd00DlNsodUbkiAWUH7C7HaoicsEag==",
-        "X-Requested-With": "XMLHttpRequest",
-    }
-
     payload = {
         "method": "getHomeNum",
         "data[0][name]": "city",
@@ -147,147 +210,106 @@ async def dtek_checker(redis: Redis):
 
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, data=payload) as response:
-                response_text = await response.text()
-                if "ROBOT" in response_text:
-                    await asyncio.sleep(2)
-                    await dtek_checker(redis)
-                    return
-                logger.debug(response_text)
-                js = json.loads(response_text)
-                await redis.set("dtek_update_timestamp", js["updateTimestamp"])
-                await redis.set("sub_type", js["data"][HOUSE_NUM]["sub_type"])
-                await redis.set("start_date", js["data"][HOUSE_NUM]["start_date"])
-                await redis.set("end_date", js["data"][HOUSE_NUM]["end_date"])
-                await redis.set("type", js["data"][HOUSE_NUM]["type"])
-                await redis.set(
-                    "sub_type_reason", js["data"][HOUSE_NUM]["sub_type_reason"][0]
-                )
+            for attempt in range(MAX_ROBOT_RETRIES):
+                async with session.get(
+                    DTEK_AJAX_URL, headers=DTEK_HEADERS, data=payload
+                ) as response:
+                    response_text = await response.text()
+                if "ROBOT" not in response_text:
+                    break
+                await asyncio.sleep(2 * (attempt + 1))
+            else:
+                logger.warning("dtek_checker: anti-bot page, retries exhausted")
+                return
+
+        logger.debug(response_text)
+        js = json.loads(response_text)
+        house = js["data"][HOUSE_NUM]
+        reasons = house.get("sub_type_reason") or [""]
+
+        await redis.mset(
+            {
+                "dtek_update_timestamp": js.get("updateTimestamp") or "",
+                "sub_type": house.get("sub_type") or "",
+                "start_date": house.get("start_date") or "",
+                "end_date": house.get("end_date") or "",
+                "type": house.get("type") or "",
+                "sub_type_reason": reasons[0] or "",
+            }
+        )
     except Exception as e:
-        logger.error(e)
+        logger.error(f"dtek_checker: {e!r}")
 
 
-async def send_notification(b: Bot, first_start=True):
+async def send_notification(first_start=True):
     if first_start:
-        msg = await b.send_message(MY_ID, "Bot started!", disable_notification=True)
-        await r.set("edit_msg_id", msg.message_id)
+        await send_status_message("Bot started!", notify=False)
 
 
-async def msg_editor(b: Bot, lock):
-    global zones, DONATE_LINK
-
+async def msg_editor(b: Bot, lock: asyncio.Lock):
     async with lock:
         msg_to_edit = await r.get("edit_msg_id")
-    dtek_last_update = await r.get("dtek_update_timestamp")
-    status = await r.get("status")
+    if msg_to_edit is None:
+        return
+
+    dtek_last_update = await r.get("dtek_update_timestamp") or "-"
+    status = to_int_or_none(await r.get("status"))
     sub_type = await r.get("sub_type")
-    now = time_with_tz()
-    status = to_int_or_none(status)
     end_date = await r.get("end_date")
     start_date = await r.get("start_date")
-    ranges_today = await r.get("ranges_today")
-    ranges_today = json.loads(ranges_today)
-    ranges_tomorrow = await r.get("ranges_tomorrow")
-    ranges_tomorrow = json.loads(ranges_tomorrow)
-    last_update_str = await r.get("last_update_str")
-    electricity_status_text = ""
+    ranges_today = await _load_json("ranges_today", [])
+    ranges_tomorrow = await _load_json("ranges_tomorrow", [])
+    last_update_str = await r.get("last_update_str") or "-"
+    is_photo = bool(to_int_or_none(await r.get("edit_msg_is_photo")))
 
-    off_time = datetime.datetime.fromtimestamp(float(await r.get("off_time")))
-    on_time = datetime.datetime.fromtimestamp(float(await r.get("on_time")))
+    now = time_with_tz()
+    now_ts = now.timestamp()
+    off_ts = await _get_ts("off_time")
+    on_ts = await _get_ts("on_time")
 
-    tz_info_off_time = off_time.tzinfo
-    tz_info_on_time = on_time.tzinfo
-
-    prev_value = await r.get("prev_timetable")
-    prev_timetable = int(prev_value) if prev_value else 0
-
-    # tomorrow_prev_timetable_text = r.get("tomorrow_prev_timetable_text")
-    # today_prev_timetable_text = r.get("today_prev_timetable_text")
-    #
-    # if (ranges_today != today_prev_timetable_text) and (not ranges_tomorrow) and ():
-    #     await b.send_message(
-    #         text="Змінився графік на сьогодні! \n"
-    #         "📅Графік на сьогодні: \n"
-    #         + "Світло буде відсутнє \n🕓 "
-    #         + " \n🕓 ".join(ranges_today),
-    #         chat_id=MY_ID,
-    #     )
-
-    tomorrow = (
-        ("Світло буде відсутнє \n🕓 " + " \n🕓 ".join(ranges_tomorrow))
-        if ranges_tomorrow
-        else "Відсутній"
-    )
-
-    logger.info(f"{prev_timetable} {ranges_tomorrow}")
+    prev_timetable = to_int_or_none(await r.get("prev_timetable")) or 0
     if not prev_timetable and ranges_tomorrow:
-        logger.info("Sent timetable change!")
-        text = (
-                "Додано графіки на завтра! \n\n"
-                + "📅<b>Графік на завтра:</b> \n"
-                + tomorrow
-        )
-        text += f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
-
-        # photo = FSInputFile(path="js_render/gpv42_schedule_combined.png")
-        # await bot.send_photo(chat_id=MY_ID, caption=text, photo=photo)
-        # await b.send_message(chat_id=MY_ID, text=text)
+        logger.info("Tomorrow timetable appeared")
         await r.set("prev_timetable", 1)
-
-    text_ranges = (
-            (
-                    "📅Графік на сьогодні: \n"
-                    + "Світло буде відсутнє \n🕓 "
-                    + " \n🕓 ".join(ranges_today)
-            )
-            + " \n\n"
-            + "📅<b>Графік на завтра:</b> \n"
-            + tomorrow
-    )
-
-    if not ranges_tomorrow:
+    elif not ranges_tomorrow and prev_timetable:
         await r.set("prev_timetable", 0)
 
-    # await r.set(
-    #     "tomorrow_prev_timetable_text", ranges_tomorrow if ranges_tomorrow else ""
-    # )
-    # await r.set("today_prev_timetable_text", tomorrow if ranges_today else "")
+    text_ranges = (
+        "📅Графік на сьогодні: \n"
+        + format_ranges(ranges_today)
+        + " \n\n"
+        + "📅<b>Графік на завтра:</b> \n"
+        + format_ranges(ranges_tomorrow)
+    )
 
     if status == 1:
-        electricity_status_text += "💡Світло є! \n📍Совіньйон 1, Ольгіївська"
+        electricity_status_text = "💡Світло є! \n📍Совіньйон 1, Ольгіївська"
         time_av = (
             f"Світло присутнє протягом: \n"
-            f"{time_format((now.replace(tzinfo=tz_info_on_time) - on_time).total_seconds())} \n"
-            f"🟢 Увімкнено о {on_time.strftime('%H:%M:%S (%d.%m)')}"
+            f"{time_format(now_ts - on_ts)} \n"
+            f"🟢 Увімкнено о {_ts_to_kyiv(on_ts).strftime('%H:%M:%S (%d.%m)')}"
         )
     else:
-        electricity_status_text += "⚫️Світла немає! \nСовіньйон 1, Ольгіївська"
+        electricity_status_text = "⚫️Світла немає! \nСовіньйон 1, Ольгіївська"
         time_av = (
             f"Світло відсутнє протягом: \n"
-            f"{time_format((now.replace(tzinfo=tz_info_off_time) - off_time).total_seconds())} \n"
-            f"⚫️ Вимкнено о {off_time.strftime('%H:%M:%S (%d.%m)')}"
+            f"{time_format(now_ts - off_ts)} \n"
+            f"⚫️ Вимкнено о {_ts_to_kyiv(off_ts).strftime('%H:%M:%S (%d.%m)')}"
         )
 
-    if sub_type == "":
+    if not sub_type:
         sub_type = "Наразі відключень НЕМАЄ"
-
-    current_hour = time_with_tz().hour
-    current_weekday = time_with_tz().weekday()
-    current_cell = current_hour + current_weekday * 24
-
-    zone_list: list[Zone] = get_next_zones(zones, current_cell)
 
     msg_text = f"<b>{electricity_status_text}</b> \n{time_av} \n"
 
-    use_schedules = to_int_or_none(await r.get("enable_schedule"))
-
-    if use_schedules:
+    if to_int_or_none(await r.get("enable_schedule")):
+        current_cell = now.hour + now.weekday() * 24
+        zone_list: list[Zone] = get_next_zones(zones, current_cell)
         msg_text += (
             f"---------------------\n"
             f"Зараз {zone_to_string(zones[current_cell])[0]} \n"
             f"---------------------\n"
         )
-
         for zone in zone_list:
             msg_text += f"До {zone.zone_name[1]} о {zone.time}: \n{zone.time_left} \n"
         msg_text += "---------------------\n"
@@ -297,69 +319,102 @@ async def msg_editor(b: Bot, lock):
     msg_text += (
         f"📡 Дані з ДТЕКу: \n<i>{sub_type}</i> \nОновлено о: {dtek_last_update} "
     )
-
-    if start_date != "":
+    if start_date:
         msg_text += f"\nВимкнення о {start_date}"
-    if end_date != "":
+    if end_date:
         msg_text += f"\n\n<b>Відновлення о {end_date}</b>"
 
-    msg_text += (
-            "\n\n" + text_ranges + (f" \n\n🗓 Актуальність графіку: \n{last_update_str} ")
-    )
+    actuality = f"\n\n🗓 Актуальність графіку: \n{last_update_str} "
+    full_text = msg_text + f"\n\n{text_ranges}" + actuality + DONATE_FOOTER
+    if is_photo and _visible_len(full_text) > CAPTION_LIMIT:
+        # caption is limited to 1024 chars; the picture already shows the timetable
+        full_text = msg_text + actuality + DONATE_FOOTER
+    msg_text = full_text
 
-    msg_text += f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
+    img_key = ""
+    if is_photo:
+        raw_today, raw_tomorrow, img_now, img_key = await _timetable_image_state()
+    state = f"{img_key}\n{msg_text}"
 
-    prev_msg_text: str = await r.get("prev_msg_text")
-    if (prev_msg_text is None) or (msg_text == prev_msg_text):
-        logger.debug("same or none, skipped...")
-    else:
-        # photo = FSInputFile("js_render/gpv42_schedule_combined.png")
-        # await b.edit_message_media(media=InputMediaPhoto(media=photo))
-        # await b.edit_message_caption(caption=msg_text, chat_id=MY_ID, message_id=msg_to_edit)
-        await b.edit_message_text(msg_text, chat_id=MY_ID, message_id=msg_to_edit)
-    await r.set("prev_msg_text", msg_text)
+    if state == await r.get("prev_msg_text"):
+        logger.debug("same, skipped...")
+        return
+
+    message_id = int(msg_to_edit)
+    try:
+        if is_photo and img_key != await r.get("prev_img_key"):
+            await b.edit_message_media(
+                media=InputMediaPhoto(
+                    media=await _render_photo(raw_today, raw_tomorrow, img_now),
+                    caption=msg_text,
+                    show_caption_above_media=True,
+                ),
+                chat_id=MY_ID,
+                message_id=message_id,
+            )
+            await r.set("prev_img_key", img_key)
+        else:
+            await _edit_text_or_caption(message_id, msg_text, is_photo)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            logger.error(f"msg_editor: {e}")
+            return
+    await r.set("prev_msg_text", state)
 
 
 async def set_start_values():
-    on_time = await r.get("on_time")
-    off_time = await r.get("off_time")
-    pause = await r.get("pause")
-    send_request = await r.get("send_request")
-    last_ping_update = await r.get("last_ping_update")
-
-    now = datetime.datetime.now().timestamp()
-    if not on_time:
-        await r.set("on_time", now)
-    if not off_time:
-        await r.set("off_time", now)
-    if not pause:
-        await r.set("pause", 0)
-    if not last_ping_update:
-        await r.set("last_ping_update", str(now))
-    if not send_request:
-        await r.set("send_request", 0)
+    now = str(time_with_tz().timestamp())
+    defaults = {
+        "on_time": now,
+        "off_time": now,
+        "pause": 0,
+        "last_ping_update": now,
+        "send_request": 0,
+    }
+    for key, value in defaults.items():
+        await r.setnx(key, value)
 
 
 async def write_dtek_timetable_to_redis(red: Redis):
-    ranges_today, ranges_tomorrow, last_update_str = await get_dtek_timetable()
+    try:
+        raw_today, raw_tomorrow, last_update_str = split_days(
+            await get_raw_dtek_timetable()
+        )
+    except Exception as e:
+        logger.error(f"write_dtek_timetable_to_redis: {e!r}")
+        return
 
-    await red.set("ranges_today", json.dumps(ranges_today))
-    await red.set("ranges_tomorrow", json.dumps(ranges_tomorrow))
-    await red.set("last_update_str", last_update_str)
+    await red.mset(
+        {
+            "raw_today": json.dumps(raw_today),
+            "raw_tomorrow": json.dumps(raw_tomorrow),
+            "ranges_today": json.dumps(
+                convert_dtek_dict_to_time_ranges(raw_today), ensure_ascii=False
+            ),
+            "ranges_tomorrow": json.dumps(
+                convert_dtek_dict_to_time_ranges(raw_tomorrow), ensure_ascii=False
+            ),
+            "last_update_str": last_update_str,
+        }
+    )
 
 
 async def main():
     job_lock = asyncio.Lock()
     await bot.delete_webhook()
     await set_start_values()
-    msg_to_edit = await r.get("edit_msg_id")
-    if msg_to_edit is None:
-        await send_notification(bot, first_start=True)
-    scheduler = AsyncIOScheduler()
 
     await dtek_checker(r)
     await write_dtek_timetable_to_redis(r)
-    await msg_editor(bot, job_lock)
+
+    if await r.get("edit_msg_id") is None:
+        await send_notification(first_start=True)
+    try:
+        await msg_editor(bot, job_lock)
+    except Exception as e:
+        logger.error(f"initial msg_editor: {e!r}")
+
+    scheduler = AsyncIOScheduler(job_defaults={"coalesce": True, "max_instances": 1})
     scheduler.add_job(
         check_electricity_change, "interval", seconds=1, id="checker", args=(job_lock,)
     )
@@ -373,7 +428,13 @@ async def main():
         args=(bot, job_lock),
         id="editor",
     )
-    scheduler.add_job(write_dtek_timetable_to_redis, 'interval', seconds=DTEK_UPDATE_INTERVAL, jitter=20, args=(r,))
+    scheduler.add_job(
+        write_dtek_timetable_to_redis,
+        "interval",
+        seconds=DTEK_UPDATE_INTERVAL,
+        jitter=20,
+        args=(r,),
+    )
     scheduler.start()
 
     await dtek_timetable_bot.start()

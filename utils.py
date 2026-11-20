@@ -1,10 +1,8 @@
 import datetime
-from typing import Tuple
 
 import numpy as np
-import pytz
 
-from loader import TIMEZONE
+from loader import KYIV_TZ
 from models import Zone
 
 time = [f"0{i}:00:00" if i < 10 else f"{i}:00:00" for i in range(24)]
@@ -13,7 +11,7 @@ time = [f"0{i}:00:00" if i < 10 else f"{i}:00:00" for i in range(24)]
 
 
 def time_with_tz():
-    return datetime.datetime.now(tz=pytz.timezone(TIMEZONE))
+    return datetime.datetime.now(tz=KYIV_TZ)
 
 
 def time_format(seconds, is_striped=False) -> str:
@@ -64,7 +62,10 @@ def get_time_by_pos(pos):
 def time_left(t2, is_striped=True):
     t1 = datetime.datetime.strptime(time_with_tz().strftime("%H:%M:%S"), "%H:%M:%S")
     t2 = datetime.datetime.strptime(t2, "%H:%M:%S")
-    return time_format(round((t2 - t1).total_seconds()), is_striped=is_striped)
+    seconds = round((t2 - t1).total_seconds())
+    if seconds < 0:  # target time is after midnight
+        seconds += 24 * 3600
+    return time_format(seconds, is_striped=is_striped)
 
 
 def zone_to_string(zone: str) -> tuple[str, str]:
@@ -75,6 +76,8 @@ def zone_to_string(zone: str) -> tuple[str, str]:
             return 'ЧОРНА ЗОНА', 'ЧОРНОЇ ЗОНИ'
         case 'maybe':
             return 'СІРА ЗОНА', 'СІРОЇ ЗОНИ'
+        case _:
+            return str(zone), str(zone)
 
 
 def get_next_zones(zones: list, current_cell, num_zones: int = 5, ignore_not_black: bool = True):
