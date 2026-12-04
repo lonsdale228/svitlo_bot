@@ -34,8 +34,8 @@ CAPTION_LIMIT = 1024
 
 DTEK_AJAX_URL = "https://www.dtek-oem.com.ua/ua/ajax"
 REGION_NAME = "с. Лиманка"
-STREET_NAME = "вул. Центральна"
-HOUSE_NUM = "7/1"
+STREET_NAME = "вул. Затишна"
+HOUSE_NUM = "10"
 
 DONATE_FOOTER = f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
 
