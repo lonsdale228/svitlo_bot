@@ -1,40 +1,146 @@
 import asyncio
 import datetime
 import json
+import logging
 import re
+import time
 
 import aiohttp
 import pytz
 
 
-dtek_url = "https://www.dtek-oem.com.ua/ua/shutdowns"
+logger = logging.getLogger(__name__)
 
-headers = {
+DTEK_BASE = "https://www.dtek-oem.com.ua"
+dtek_url = f"{DTEK_BASE}/ua/shutdowns"
+DTEK_AJAX_URL = f"{DTEK_BASE}/ua/ajax"
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+)
+
+# No hardcoded cookies / CSRF: the session gets fresh ones from the site itself.
+_PAGE_HEADERS = {
+    "User-Agent": _USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en-US;q=0.7,en;q=0.6",
+}
+
+_AJAX_HEADERS = {
     "Accept": "application/json, text/javascript, */*; q=0.01",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
-    "Accept-Language": "ru-UA,ru;q=0.9,en-US;q=0.8,en;q=0.7,uk-UA;q=0.6,uk;q=0.5,ru-RU;q=0.4",
-    "Cache-Control": "no-cache",
     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    "Cookie": "Domain=dtek-oem.com.ua; _language=4feef5ffdc846bbf9c35c97292b7b3e6c48117a536a6462b530e0984a39d6bd4a%3A2%3A%7Bi%3A0%3Bs%3A9%3A%22_language%22%3Bi%3A1%3Bs%3A2%3A%22uk%22%3B%7D; visid_incap_2398477=ghJ0YgB6R/KpZqwEZxd+EoTBuWcAAAAAQUIPAAAAAADnQgnSvBV37xZZSm1fpS2A; _hjSessionUser_2709929=eyJpZCI6ImEyMDNmZDQ1LTcxNWEtNTNkZS04MmZlLWQwM2JjZGFhNmM2MSIsImNyZWF0ZWQiOjE3MjA0NjUyMjgwNDYsImV4aXN0aW5nIjp0cnVlfQ==; dtek-oem=270l552t6ieairkj86vu0rvsbs; _csrf-dtek-oem=e8a957ff6d0501cd896ae0d5d4f71df37f4d2d3b83834278c677f85ef15485f5a%3A2%3A%7Bi%3A0%3Bs%3A14%3A%22_csrf-dtek-oem%22%3Bi%3A1%3Bs%3A32%3A%22F6rC_JSWvCHY90MNFplfGz2RG87NH3bB%22%3B%7D; incap_ses_688_2398477=69b1dXNC8R3mpdgjDqAkDITBuWcAAAAAlLWhTrVrjoQMNEq5zfa/3A==; _ga_B5BT53GY2T=GS1.1.1740226949.1.0.1740226949.60.0.0; _ga=GA1.3.1034517031.1740226950; _gid=GA1.3.548904090.1740226950; _gat_gtag_UA_141782039_1=1; incap_wrt_377=kcG5ZwAAAAALawVxGQAI+QIQ7vmbnFAYvYXnvQYgAiiFg+e9BjABp6YztWQ5tmYh13BRxr9v5Q==",
-    "Origin": "https://www.dtek-oem.com.ua",
-    "Pragma": "no-cache",
-    "Priority": "u=1, i",
-    "Referer": "https://www.dtek-oem.com.ua/ua/shutdowns",
-    "Sec-Ch-Ua": '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-    "X-Csrf-Token": "gJASGCjYpQvg7GGEDT4eIueld_RnbGIshdRB5sH4ZijGpmBbd5L2XJavKd00DlNsodUbkiAWUH7C7HaoicsEag==",
+    "Origin": DTEK_BASE,
+    "Referer": dtek_url,
     "X-Requested-With": "XMLHttpRequest",
 }
 
-
 KYIV_TZ = pytz.timezone("Europe/Kyiv")
 GROUP = "GPV4.2"
-MAX_ROBOT_RETRIES = 5
+
+# After an anti-bot page we stop requesting for a while (growing backoff)
+# instead of hammering the site, which only extends the block.
+BACKOFF_START = 5 * 60
+BACKOFF_MAX = 60 * 60
+
+
+class DtekBlocked(RuntimeError):
+    pass
+
+
+_session: aiohttp.ClientSession | None = None
+_lock = asyncio.Lock()
+_csrf: str | None = None
+_blocked_until = 0.0
+_backoff = BACKOFF_START
+
+
+def _get_session() -> aiohttp.ClientSession:
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(
+            headers=_PAGE_HEADERS,
+            timeout=aiohttp.ClientTimeout(total=30),
+        )
+    return _session
+
+
+def _is_robot(text: str) -> bool:
+    # Imperva may inject its script into normal pages too, so "Incapsula"
+    # alone means blocked only when the real content is missing.
+    if "ROBOT" in text:
+        return True
+    return "Incapsula" in text and "DisconSchedule" not in text and not text.lstrip().startswith("{")
+
+
+def _check_blocked():
+    left = _blocked_until - time.monotonic()
+    if left > 0:
+        raise DtekBlocked(f"DTEK anti-bot cooldown, {int(left)}s left")
+
+
+def _mark_blocked():
+    global _blocked_until, _backoff, _csrf
+    _blocked_until = time.monotonic() + _backoff
+    logger.warning(f"DTEK anti-bot page, pausing requests for {_backoff // 60} min")
+    _backoff = min(_backoff * 2, BACKOFF_MAX)
+    _csrf = None
+    # drop possibly "flagged" cookies, start clean next time
+    if _session is not None:
+        _session.cookie_jar.clear()
+    raise DtekBlocked("DTEK anti-bot page")
+
+
+def _mark_ok():
+    global _backoff
+    _backoff = BACKOFF_START
+
+
+async def _fetch_page() -> str:
+    """GET shutdowns page (also refreshes cookies and CSRF token)."""
+    global _csrf
+    _check_blocked()
+    async with _get_session().get(dtek_url) as response:
+        html = await response.text()
+    if _is_robot(html):
+        _mark_blocked()
+    _mark_ok()
+    m = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
+    if m:
+        _csrf = m.group(1)
+    return html
+
+
+async def fetch_house_info(city: str, street: str) -> dict:
+    """POST getHomeNum to DTEK ajax, returns parsed JSON."""
+    global _csrf
+    async with _lock:
+        if _csrf is None:
+            await _fetch_page()
+        _check_blocked()
+        payload = {
+            "method": "getHomeNum",
+            "data[0][name]": "city",
+            "data[0][value]": city,
+            "data[1][name]": "street",
+            "data[1][value]": street,
+        }
+        hdrs = dict(_AJAX_HEADERS)
+        if _csrf:
+            hdrs["X-Csrf-Token"] = _csrf
+        async with _get_session().post(DTEK_AJAX_URL, data=payload, headers=hdrs) as response:
+            text = await response.text()
+        if _is_robot(text):
+            _mark_blocked()
+        try:
+            js = json.loads(text)
+        except json.JSONDecodeError:
+            # most likely stale CSRF -> refresh it on next call
+            _csrf = None
+            raise ValueError(f"DTEK ajax: non-JSON response ({response.status}): {text[:200]!r}")
+        _mark_ok()
+        return js
+
 
 # DTEK hour status -> (first half off, second half off)
 _OFF_HALVES = {
@@ -83,15 +189,8 @@ def convert_dtek_dict_to_time_ranges(dtek_dict: dict) -> list[str]:
 
 async def get_raw_dtek_timetable() -> dict | None:
     """Fetch DTEK shutdowns page and return parsed DisconSchedule.fact JSON."""
-    async with aiohttp.ClientSession(headers=headers) as session:
-        for attempt in range(MAX_ROBOT_RETRIES):
-            async with session.get(dtek_url) as response:
-                html = await response.text()
-            if "ROBOT" not in html:
-                break
-            await asyncio.sleep(2 * (attempt + 1))
-        else:
-            raise RuntimeError("DTEK anti-bot page, retries exhausted")
+    async with _lock:
+        html = await _fetch_page()
 
     match = re.search(r"DisconSchedule\.fact\s*=\s*({.*})", html, flags=re.S)
     if not match:
