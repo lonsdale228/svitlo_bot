@@ -5,7 +5,6 @@ import json
 import os
 import re
 
-import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile, InputMediaPhoto
@@ -14,8 +13,8 @@ from redis.asyncio import Redis
 
 from get_dtek_timetable import (
     convert_dtek_dict_to_time_ranges,
+    fetch_house_info,
     get_raw_dtek_timetable,
-    headers as DTEK_HEADERS,
     split_days,
 )
 from loader import bot, dp, logger, dtek_timetable_bot, DONATE_LINK, KYIV_TZ
@@ -29,10 +28,8 @@ from timetables import zones
 MY_ID = os.getenv("CHANNEL_ID")
 DTEK_UPDATE_INTERVAL = 90
 MSG_UPDATE_INTERVAL = 10
-MAX_ROBOT_RETRIES = 5
 CAPTION_LIMIT = 1024
 
-DTEK_AJAX_URL = "https://www.dtek-oem.com.ua/ua/ajax"
 REGION_NAME = "с. Лиманка"
 STREET_NAME = "вул. Затишна"
 HOUSE_NUM = "10"
@@ -200,30 +197,9 @@ async def send_change_msg(is_on: int):
 
 
 async def dtek_checker(redis: Redis):
-    payload = {
-        "method": "getHomeNum",
-        "data[0][name]": "city",
-        "data[0][value]": REGION_NAME,
-        "data[1][name]": "street",
-        "data[1][value]": STREET_NAME,
-    }
-
     try:
-        async with aiohttp.ClientSession() as session:
-            for attempt in range(MAX_ROBOT_RETRIES):
-                async with session.get(
-                    DTEK_AJAX_URL, headers=DTEK_HEADERS, data=payload
-                ) as response:
-                    response_text = await response.text()
-                if "ROBOT" not in response_text:
-                    break
-                await asyncio.sleep(2 * (attempt + 1))
-            else:
-                logger.warning("dtek_checker: anti-bot page, retries exhausted")
-                return
-
-        logger.debug(response_text)
-        js = json.loads(response_text)
+        js = await fetch_house_info(REGION_NAME, STREET_NAME)
+        logger.debug(js)
         house = js["data"][HOUSE_NUM]
         reasons = house.get("sub_type_reason") or [""]
 
