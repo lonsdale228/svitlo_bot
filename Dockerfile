@@ -19,6 +19,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /bot/requirements.txt
 RUN pip install --no-cache-dir --upgrade -r /bot/requirements.txt
 
+# Headless Chromium for fetching the DTEK site (Imperva JS check).
+# Stored outside /bot, because docker-compose mounts the project over /bot.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY . /bot
 
 CMD ["python", "bot.py"]

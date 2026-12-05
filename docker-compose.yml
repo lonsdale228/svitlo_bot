@@ -10,6 +10,8 @@ services:
       - redis
     environment:
       TZ: "Europe/Kyiv"
+    # Chromium crashes with Docker's default 64MB /dev/shm
+    shm_size: "1gb"
     volumes:
       - .:/bot
 
