@@ -5,6 +5,7 @@ import json
 import os
 import re
 
+import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile, InputMediaPhoto
@@ -12,10 +13,9 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from redis.asyncio import Redis
 
 from get_dtek_timetable import (
-    DtekBlocked,
     convert_dtek_dict_to_time_ranges,
-    fetch_house_info,
     get_raw_dtek_timetable,
+    headers as DTEK_HEADERS,
     split_days,
 )
 from loader import bot, dp, logger, dtek_timetable_bot, DONATE_LINK, KYIV_TZ
@@ -27,10 +27,12 @@ from utils import time_format, get_next_zones, time_with_tz, zone_to_string
 from timetables import zones
 
 MY_ID = os.getenv("CHANNEL_ID")
-DTEK_UPDATE_INTERVAL = 180
+DTEK_UPDATE_INTERVAL = 90
 MSG_UPDATE_INTERVAL = 10
+MAX_ROBOT_RETRIES = 5
 CAPTION_LIMIT = 1024
 
+DTEK_AJAX_URL = "https://www.dtek-oem.com.ua/ua/ajax"
 REGION_NAME = "с. Лиманка"
 STREET_NAME = "вул. Затишна"
 HOUSE_NUM = "10"
@@ -198,9 +200,30 @@ async def send_change_msg(is_on: int):
 
 
 async def dtek_checker(redis: Redis):
+    payload = {
+        "method": "getHomeNum",
+        "data[0][name]": "city",
+        "data[0][value]": REGION_NAME,
+        "data[1][name]": "street",
+        "data[1][value]": STREET_NAME,
+    }
+
     try:
-        js = await fetch_house_info(REGION_NAME, STREET_NAME)
-        logger.debug(js)
+        async with aiohttp.ClientSession() as session:
+            for attempt in range(MAX_ROBOT_RETRIES):
+                async with session.get(
+                    DTEK_AJAX_URL, headers=DTEK_HEADERS, data=payload
+                ) as response:
+                    response_text = await response.text()
+                if "ROBOT" not in response_text:
+                    break
+                await asyncio.sleep(2 * (attempt + 1))
+            else:
+                logger.warning("dtek_checker: anti-bot page, retries exhausted")
+                return
+
+        logger.debug(response_text)
+        js = json.loads(response_text)
         house = js["data"][HOUSE_NUM]
         reasons = house.get("sub_type_reason") or [""]
 
@@ -214,8 +237,6 @@ async def dtek_checker(redis: Redis):
                 "sub_type_reason": reasons[0] or "",
             }
         )
-    except DtekBlocked as e:
-        logger.debug(f"dtek_checker: {e}")
     except Exception as e:
         logger.error(f"dtek_checker: {e!r}")
 
@@ -359,9 +380,6 @@ async def write_dtek_timetable_to_redis(red: Redis):
         raw_today, raw_tomorrow, last_update_str = split_days(
             await get_raw_dtek_timetable()
         )
-    except DtekBlocked as e:
-        logger.debug(f"write_dtek_timetable_to_redis: {e}")
-        return
     except Exception as e:
         logger.error(f"write_dtek_timetable_to_redis: {e!r}")
         return
