@@ -65,10 +65,18 @@ def _ts_to_kyiv(ts: float) -> datetime.datetime:
     return datetime.datetime.fromtimestamp(ts, tz=KYIV_TZ)
 
 
-def format_ranges(ranges: list[str] | None) -> str:
-    if not ranges:
-        return "Відсутній"
-    return "Світло буде відсутнє \n🕓 " + " \n🕓 ".join(ranges)
+def format_groups_ranges(raw_groups: dict, day: str) -> str:
+    """Per-group outage ranges for 'today' / 'tomorrow', in PICTURE_GROUPS order."""
+    parts = []
+    for group, label, _ in PICTURE_GROUPS:
+        ranges = convert_dtek_dict_to_time_ranges(
+            (raw_groups.get(group) or {}).get(day) or {}
+        )
+        if ranges:
+            parts.append(f"<b>{label}:</b> \n🕓 " + " \n🕓 ".join(ranges))
+        else:
+            parts.append(f"<b>{label}:</b> Відсутній")
+    return " \n".join(parts)
 
 
 async def _load_json(key: str, default):
@@ -240,8 +248,8 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
     sub_type = await r.get("sub_type")
     end_date = await r.get("end_date")
     start_date = await r.get("start_date")
-    ranges_today = await _load_json("ranges_today", [])
-    ranges_tomorrow = await _load_json("ranges_tomorrow", [])
+    raw_groups = await _load_json("raw_groups", {})
+    has_tomorrow = any((g or {}).get("tomorrow") for g in raw_groups.values())
     last_update_str = await r.get("last_update_str") or "-"
     is_photo = bool(to_int_or_none(await r.get("edit_msg_is_photo")))
 
@@ -251,18 +259,18 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
     on_ts = await _get_ts("on_time")
 
     prev_timetable = to_int_or_none(await r.get("prev_timetable")) or 0
-    if not prev_timetable and ranges_tomorrow:
+    if not prev_timetable and has_tomorrow:
         logger.info("Tomorrow timetable appeared")
         await r.set("prev_timetable", 1)
-    elif not ranges_tomorrow and prev_timetable:
+    elif not has_tomorrow and prev_timetable:
         await r.set("prev_timetable", 0)
 
     text_ranges = (
         "📅Графік на сьогодні: \n"
-        + format_ranges(ranges_today)
+        + format_groups_ranges(raw_groups, "today")
         + " \n\n"
         + "📅<b>Графік на завтра:</b> \n"
-        + format_ranges(ranges_tomorrow)
+        + format_groups_ranges(raw_groups, "tomorrow")
     )
 
     if status == 1:
