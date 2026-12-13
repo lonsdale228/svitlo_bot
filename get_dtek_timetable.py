@@ -169,7 +169,7 @@ async def close_browser():
         _pw = None
 
 
-def split_days(data: dict | None) -> tuple[dict, dict, str]:
+def split_days(data: dict | None, group_name: str = GROUP) -> tuple[dict, dict, str]:
     """Raw DisconSchedule.fact -> (today hours dict, tomorrow hours dict, update str)."""
     if not data:
         return {}, {}, ""
@@ -180,7 +180,7 @@ def split_days(data: dict | None) -> tuple[dict, dict, str]:
 
     for key, val in (data.get("data") or {}).items():
         day = datetime.datetime.fromtimestamp(int(key), tz=KYIV_TZ).date()
-        group = (val or {}).get(GROUP)
+        group = (val or {}).get(group_name)
         if not group:
             continue
         if day == today:

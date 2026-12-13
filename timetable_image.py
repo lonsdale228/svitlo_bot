@@ -16,6 +16,9 @@ ROW_GAP = 10
 TITLE_H = 58
 DAY_GAP = 34
 RADIUS = 10
+GROUP_H = 64            # group header band
+GROUP_GAP_IN = 6        # header band -> first day title
+GROUP_GAP = 12          # extra space between group sections
 
 # ---- colors -----------------------------------------------------------------
 BG = "#FFFFFF"
@@ -27,6 +30,9 @@ ON = "#DDF3E4"          # light is on
 OFF = "#2F3A45"         # light is off
 MAYBE = "#F6C453"       # possible outage
 NOW = "#E5484D"         # current-time marker
+GROUP_BG = "#2F3A45"    # group header band
+GROUP_TEXT = "#FFFFFF"
+GROUP_MUTED = "#C9D1D9"
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
 
@@ -90,7 +96,7 @@ def _draw_day(
     now: datetime.datetime | None,
 ):
     draw = ImageDraw.Draw(img)
-    draw.text((PAD, y + 8), title, font=_font(32, True), fill=TEXT)
+    draw.text((PAD, y + 12), title, font=_font(28, True), fill=TEXT)
     y += TITLE_H
 
     grid_w = WIDTH - 2 * PAD
@@ -145,26 +151,55 @@ def _draw_legend(draw: ImageDraw.ImageDraw, y: int):
         x += draw.textlength(label, font=font) + 36
 
 
+def _draw_group_header(draw: ImageDraw.ImageDraw, y: int, title: str, subtitle: str):
+    box = (PAD, y, WIDTH - PAD, y + GROUP_H)
+    draw.rounded_rectangle(box, RADIUS, fill=GROUP_BG)
+    font_t = _font(34, True)
+    l, t, r, b = draw.textbbox((0, 0), title, font=font_t)
+    ty = y + (GROUP_H - (b - t)) / 2 - t
+    draw.text((PAD + 20 - l, ty), title, font=font_t, fill=GROUP_TEXT)
+    if subtitle:
+        font_s = _font(26)
+        sl, st, sr, sb = draw.textbbox((0, 0), subtitle, font=font_s)
+        draw.text(
+            (PAD + 20 + (r - l) + 24 - sl, y + (GROUP_H - (sb - st)) / 2 - st),
+            subtitle, font=font_s, fill=GROUP_MUTED,
+        )
+
+
+def _group_height() -> int:
+    return GROUP_H + GROUP_GAP_IN + 2 * (_day_height() + DAY_GAP)
+
+
 def render_timetable(
-    today: dict | None,
-    tomorrow: dict | None,
+    groups: list[tuple[str, str, dict | None, dict | None]],
     now: datetime.datetime,
 ) -> BytesIO:
     """
+    groups: [(title, subtitle, today, tomorrow), ...], one section per group.
     today / tomorrow: DTEK dicts {"1": "yes"|"no"|"first"|"second"|..., ..., "24": ...}
     now: current time in Kyiv (used for dates and the current-hour marker).
     Output only changes when the schedule or the current hour changes.
     """
-    height = PAD + 2 * _day_height() + DAY_GAP + 30 + 28 + PAD
+    n = len(groups)
+    height = PAD + n * _group_height() + (n - 1) * GROUP_GAP + 28 + PAD
     img = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(img)
 
     tmr = now + datetime.timedelta(days=1)
+    today_title = f"Сьогодні · {now:%d.%m} ({WEEKDAYS[now.weekday()]})"
+    tmr_title = f"Завтра · {tmr:%d.%m} ({WEEKDAYS[tmr.weekday()]})"
+
     y = PAD
-    _draw_day(img, y, f"Сьогодні · {now:%d.%m} ({WEEKDAYS[now.weekday()]})", today, now)
-    y += _day_height() + DAY_GAP
-    _draw_day(img, y, f"Завтра · {tmr:%d.%m} ({WEEKDAYS[tmr.weekday()]})", tomorrow, None)
-    y += _day_height() + 30
+    for i, (title, subtitle, today, tomorrow) in enumerate(groups):
+        if i:
+            y += GROUP_GAP
+        _draw_group_header(draw, y, title, subtitle)
+        y += GROUP_H + GROUP_GAP_IN
+        _draw_day(img, y, today_title, today, now)
+        y += _day_height() + DAY_GAP
+        _draw_day(img, y, tmr_title, tomorrow, None)
+        y += _day_height() + DAY_GAP
 
     _draw_legend(draw, y)
 

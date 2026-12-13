@@ -34,6 +34,12 @@ REGION_NAME = "с. Лиманка"
 STREET_NAME = "вул. Затишна"
 HOUSE_NUM = "10"
 
+# Groups drawn on the timetable picture, in order: (DTEK group, label, address)
+PICTURE_GROUPS = [
+    ("GPV1.1", "Група 1.1", "вул. Центральна, 1/А"),
+    ("GPV4.2", "Група 4.2", f"{STREET_NAME}, {HOUSE_NUM}"),
+]
+
 DONATE_FOOTER = f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
 
 # Keep references to fire-and-forget tasks so they are not garbage-collected
@@ -83,28 +89,29 @@ def _visible_len(text: str) -> int:
 
 # ---- timetable picture ------------------------------------------------------
 
-async def _timetable_image_state() -> tuple[dict, dict, datetime.datetime, str]:
+async def _timetable_image_state() -> tuple[list, datetime.datetime, str]:
     """Picture inputs + a key that changes only when the picture changes."""
-    raw_today = await _load_json("raw_today", {})
-    raw_tomorrow = await _load_json("raw_tomorrow", {})
+    raw_groups = await _load_json("raw_groups", {})
+    groups = []
+    for group, label, address in PICTURE_GROUPS:
+        days = raw_groups.get(group) or {}
+        groups.append((label, address, days.get("today") or {}, days.get("tomorrow") or {}))
     now = time_with_tz()
-    key = json.dumps(
-        [raw_today, raw_tomorrow, now.strftime("%Y-%m-%d %H")], sort_keys=True
-    )
-    return raw_today, raw_tomorrow, now, key
+    key = json.dumps([groups, now.strftime("%Y-%m-%d %H")], sort_keys=True)
+    return groups, now, key
 
 
-async def _render_photo(raw_today: dict, raw_tomorrow: dict, now) -> BufferedInputFile:
-    buf = await asyncio.to_thread(render_timetable, raw_today, raw_tomorrow, now)
+async def _render_photo(groups: list, now) -> BufferedInputFile:
+    buf = await asyncio.to_thread(render_timetable, groups, now)
     return BufferedInputFile(buf.read(), filename="timetable.png")
 
 
 async def send_status_message(text: str, notify: bool = True):
     """New status message: caption on top, timetable picture below."""
-    raw_today, raw_tomorrow, now, img_key = await _timetable_image_state()
+    groups, now, img_key = await _timetable_image_state()
     msg = await bot.send_photo(
         MY_ID,
-        photo=await _render_photo(raw_today, raw_tomorrow, now),
+        photo=await _render_photo(groups, now),
         caption=text,
         show_caption_above_media=True,
         disable_notification=not notify,
@@ -309,7 +316,7 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
 
     img_key = ""
     if is_photo:
-        raw_today, raw_tomorrow, img_now, img_key = await _timetable_image_state()
+        img_groups, img_now, img_key = await _timetable_image_state()
     state = f"{img_key}\n{msg_text}"
 
     if state == await r.get("prev_msg_text"):
@@ -321,7 +328,7 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
         if is_photo and img_key != await r.get("prev_img_key"):
             await b.edit_message_media(
                 media=InputMediaPhoto(
-                    media=await _render_photo(raw_today, raw_tomorrow, img_now),
+                    media=await _render_photo(img_groups, img_now),
                     caption=msg_text,
                     show_caption_above_media=True,
                 ),
@@ -353,15 +360,20 @@ async def set_start_values():
 
 async def write_dtek_timetable_to_redis(red: Redis):
     try:
-        raw_today, raw_tomorrow, last_update_str = split_days(
-            await get_raw_dtek_timetable()
-        )
+        data = await get_raw_dtek_timetable()
+        raw_today, raw_tomorrow, last_update_str = split_days(data)
     except Exception as e:
         logger.error(f"write_dtek_timetable_to_redis: {e!r}")
         return
 
+    raw_groups = {}
+    for group, _, _ in PICTURE_GROUPS:
+        g_today, g_tomorrow, _ = split_days(data, group)
+        raw_groups[group] = {"today": g_today, "tomorrow": g_tomorrow}
+
     await red.mset(
         {
+            "raw_groups": json.dumps(raw_groups),
             "raw_today": json.dumps(raw_today),
             "raw_tomorrow": json.dumps(raw_tomorrow),
             "ranges_today": json.dumps(
