@@ -40,6 +40,12 @@ PICTURE_GROUPS = [
     ("GPV4.2", "Група 4.2", f"{STREET_NAME}, {HOUSE_NUM}"),
 ]
 
+# Addresses checked for current DTEK outages, in order: (label, city, street, house)
+DTEK_HOUSES = [
+    ("Група 1.1", REGION_NAME, "вул. Центральна", "1/А"),
+    ("Група 4.2", REGION_NAME, STREET_NAME, HOUSE_NUM),
+]
+
 DONATE_FOOTER = f"\n\n<a href='{DONATE_LINK}'>До чаю</a>"
 
 # Keep references to fire-and-forget tasks so they are not garbage-collected
@@ -211,25 +217,72 @@ async def send_change_msg(is_on: int):
             logger.warning(f"Can't edit previous message {prev_msg_id}: {e}")
 
 
-async def dtek_checker(redis: Redis):
-    try:
-        js = await fetch_house_info(REGION_NAME, STREET_NAME)
-        logger.debug(js)
-        house = js["data"][HOUSE_NUM]
-        reasons = house.get("sub_type_reason") or [""]
+def _norm_house(num: str) -> str:
+    # DTEK may spell "1/А" with Cyrillic or Latin letters, with/without spaces
+    return num.replace(" ", "").upper().translate(str.maketrans("ABCEHKMOPTX", "АВСЕНКМОРТХ"))
 
-        await redis.mset(
-            {
-                "dtek_update_timestamp": js.get("updateTimestamp") or "",
+
+def _find_house(houses: dict, num: str) -> dict | None:
+    if num in houses:
+        return houses[num]
+    target = _norm_house(num)
+    for key, val in houses.items():
+        if _norm_house(key) == target:
+            return val
+    return None
+
+
+async def dtek_checker(redis: Redis):
+    houses_info: dict = await _load_json("dtek_houses", {})
+
+    streets_cache: dict[tuple[str, str], dict] = {}
+    update_ts = ""
+    for label, city, street, house_num in DTEK_HOUSES:
+        try:
+            if (city, street) not in streets_cache:
+                streets_cache[(city, street)] = await fetch_house_info(city, street)
+            js = streets_cache[(city, street)]
+            logger.debug(js)
+            update_ts = js.get("updateTimestamp") or update_ts
+            house = _find_house(js.get("data") or {}, house_num)
+            if house is None:
+                logger.warning(f"dtek_checker: house {street}, {house_num} not found")
+                continue
+            reasons = house.get("sub_type_reason") or [""]
+            houses_info[label] = {
                 "sub_type": house.get("sub_type") or "",
                 "start_date": house.get("start_date") or "",
                 "end_date": house.get("end_date") or "",
                 "type": house.get("type") or "",
                 "sub_type_reason": reasons[0] or "",
             }
-        )
-    except Exception as e:
-        logger.error(f"dtek_checker: {e!r}")
+        except Exception as e:
+            logger.error(f"dtek_checker ({label}): {e!r}")
+
+    mapping = {"dtek_houses": json.dumps(houses_info, ensure_ascii=False)}
+    if update_ts:
+        mapping["dtek_update_timestamp"] = update_ts
+    # legacy flat keys (used by api/main.py) -> main address
+    main_info = houses_info.get(DTEK_HOUSES[-1][0])
+    if main_info:
+        mapping.update(main_info)
+    await redis.mset(mapping)
+
+
+def format_dtek_houses(houses_info: dict) -> str:
+    parts = []
+    for label, *_ in DTEK_HOUSES:
+        info = houses_info.get(label)
+        if info is None:
+            parts.append(f"<b>{label}:</b> <i>немає даних</i>")
+            continue
+        text = f"<b>{label}:</b> <i>{info.get('sub_type') or 'Наразі відключень НЕМАЄ'}</i>"
+        if info.get("start_date"):
+            text += f"\nВимкнення о {info['start_date']}"
+        if info.get("end_date"):
+            text += f"\n<b>Відновлення о {info['end_date']}</b>"
+        parts.append(text)
+    return "\n\n".join(parts)
 
 
 async def send_notification(first_start=True):
@@ -245,9 +298,7 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
 
     dtek_last_update = await r.get("dtek_update_timestamp") or "-"
     status = to_int_or_none(await r.get("status"))
-    sub_type = await r.get("sub_type")
-    end_date = await r.get("end_date")
-    start_date = await r.get("start_date")
+    houses_info = await _load_json("dtek_houses", {})
     raw_groups = await _load_json("raw_groups", {})
     has_tomorrow = any((g or {}).get("tomorrow") for g in raw_groups.values())
     last_update_str = await r.get("last_update_str") or "-"
@@ -288,9 +339,6 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
             f"⚫️ Вимкнено о {_ts_to_kyiv(off_ts).strftime('%H:%M:%S (%d.%m)')}"
         )
 
-    if not sub_type:
-        sub_type = "Наразі відключень НЕМАЄ"
-
     msg_text = f"<b>{electricity_status_text}</b> \n{time_av} \n"
 
     if to_int_or_none(await r.get("enable_schedule")):
@@ -308,12 +356,9 @@ async def msg_editor(b: Bot, lock: asyncio.Lock):
         msg_text += "\n"
 
     msg_text += (
-        f"📡 Дані з ДТЕКу: \n<i>{sub_type}</i> \nОновлено о: {dtek_last_update} "
+        f"📡 Дані з ДТЕКу (оновлено о: {dtek_last_update}): \n\n"
+        + format_dtek_houses(houses_info)
     )
-    if start_date:
-        msg_text += f"\nВимкнення о {start_date}"
-    if end_date:
-        msg_text += f"\n\n<b>Відновлення о {end_date}</b>"
 
     actuality = f"\n\n🗓 Актуальність графіку: \n{last_update_str} "
     full_text = msg_text + f"\n\n{text_ranges}" + actuality + DONATE_FOOTER
